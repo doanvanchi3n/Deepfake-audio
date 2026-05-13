@@ -1,71 +1,129 @@
+import os
 import torch
+import torch.nn as nn
 import torchaudio
 from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
+
 # ==============================
-# 1) CẤU HÌNH CHUNG
+# 1) CẤU HÌNH
 # ==============================
 
-# WavLM-base: encoder pretrained để trích đặc trưng âm thanh (chưa phải detector real/fake)
-MODEL_NAME = "microsoft/wavlm-base"
+# Đường dẫn checkpoint .pt do bạn train trên Kaggle.
+# Có thể đổi qua biến môi trường:
+#   export CHECKPOINT_PATH=/duong/dan/toi/deepfake_wavlm.pt
+CHECKPOINT_PATH = os.getenv(
+    "CHECKPOINT_PATH",
+    os.path.join(os.path.dirname(__file__), "models", "deepfake_wavlm.pt"),
+)
 
-# Chuẩn sample-rate cho đa số model speech pretrained
+# Backbone mặc định nếu checkpoint không lưu kèm tên backbone.
+# Đặt đúng theo lúc train: "microsoft/wavlm-base" hoặc "facebook/wav2vec2-base".
+DEFAULT_BACKBONE = os.getenv("BACKBONE_NAME", "microsoft/wavlm-base")
+
 TARGET_SR = 16000
-
-# Cố định độ dài clip để đưa vào model (giây)
 CLIP_SECONDS = 4
+DEFAULT_ID2LABEL = {0: "real", 1: "fake"}
 
-# Chọn thiết bị chạy
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 # ==============================
-# 2) LOAD FEATURE EXTRACTOR + MODEL
+# 2) ĐỊNH NGHĨA KIẾN TRÚC ĐÚNG NHƯ LÚC TRAIN
 # ==============================
+class DeepfakeClassifier(nn.Module):
+    """
+    Kiến trúc tương ứng với báo cáo đồ án:
+      backbone -> mean+std pooling -> Linear(2H, 256) + ReLU + Dropout(0.3) -> Linear(256, 2)
+    """
 
-# FeatureExtractor: xử lý waveform -> input_values (KHÔNG dùng tokenizer)
-# Đây là thứ ta cần cho audio classification/inference kiểu speech encoder.
-feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(MODEL_NAME)
+    def __init__(self, backbone_name: str, num_classes: int = 2, dropout: float = 0.3):
+        super().__init__()
+        self.backbone = AutoModel.from_pretrained(backbone_name)
+        hidden = self.backbone.config.hidden_size  # 768 cho *-base
+        self.classifier = nn.Sequential(
+            nn.Linear(2 * hidden, 256),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, num_classes),
+        )
 
-# AutoModel: load encoder WavLM
-model = AutoModel.from_pretrained(MODEL_NAME).to(device)
-
-# Chế độ inference (tắt dropout, v.v.)
-model.eval()
+    def forward(self, input_values, attention_mask=None):
+        out = self.backbone(
+            input_values=input_values,
+            attention_mask=attention_mask,
+        )
+        hs = out.last_hidden_state                  # [B, T, H]
+        mean = hs.mean(dim=1)                       # [B, H]
+        std = hs.std(dim=1)                         # [B, H]
+        emb = torch.cat([mean, std], dim=1)         # [B, 2H]
+        return self.classifier(emb)                 # [B, num_classes]
 
 
 # ==============================
-# 3) PREPROCESS AUDIO
+# 3) NẠP CHECKPOINT
+# ==============================
+def _load_checkpoint():
+    """
+    Hỗ trợ 2 định dạng checkpoint:
+    A) dict có metadata (khuyên dùng):
+        {
+            "state_dict": <model.state_dict()>,
+            "backbone_name": "microsoft/wavlm-base",
+            "id2label": {0: "real", 1: "fake"},
+        }
+    B) state_dict thuần (chỉ chứa tensor). Khi đó dùng DEFAULT_BACKBONE.
+    """
+    if not os.path.isfile(CHECKPOINT_PATH):
+        raise FileNotFoundError(
+            f"Không tìm thấy checkpoint tại: {CHECKPOINT_PATH}\n"
+            f"Hãy copy file .pt từ Kaggle vào, hoặc set biến môi trường CHECKPOINT_PATH."
+        )
+
+    blob = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+
+    if isinstance(blob, dict) and "state_dict" in blob:
+        state_dict = blob["state_dict"]
+        backbone_name = blob.get("backbone_name", DEFAULT_BACKBONE)
+        id2label = blob.get("id2label", DEFAULT_ID2LABEL)
+    else:
+        state_dict = blob
+        backbone_name = DEFAULT_BACKBONE
+        id2label = DEFAULT_ID2LABEL
+
+    model = DeepfakeClassifier(backbone_name=backbone_name)
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    if missing:
+        print(f"[infer] Missing keys: {missing}")
+    if unexpected:
+        print(f"[infer] Unexpected keys: {unexpected}")
+
+    model.to(device).eval()
+
+    feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(backbone_name)
+    return model, feature_extractor, id2label, backbone_name
+
+
+model, feature_extractor, id2label, backbone_name = _load_checkpoint()
+print(f"[infer] Loaded checkpoint: {CHECKPOINT_PATH}")
+print(f"[infer] Backbone: {backbone_name} | Device: {device} | Labels: {id2label}")
+
+
+# ==============================
+# 4) PREPROCESS AUDIO
 # ==============================
 def preprocess(path: str) -> torch.Tensor:
-    """
-    Đọc và chuẩn hóa audio:
-    - Load audio (wav, sr)
-    - Stereo -> mono
-    - Resample về 16kHz
-    - Normalize amplitude (tránh clip)
-    - Cắt/pad về đúng CLIP_SECONDS
-    Trả về: waveform 1D tensor shape [time]
-    """
-
-    # Load audio: wav shape [channels, time], sr là sample rate gốc
     wav, sr = torchaudio.load(path)
 
-    # Stereo/multi-channel -> mono
     if wav.shape[0] > 1:
         wav = wav.mean(dim=0, keepdim=True)
 
-    # Resample về TARGET_SR nếu cần
     if sr != TARGET_SR:
         wav = torchaudio.functional.resample(wav, sr, TARGET_SR)
 
-    # Bỏ channel dimension: [1, time] -> [time]
     wav = wav.squeeze(0)
-
-    # Normalize biên độ về [-1, 1] (tránh trường hợp file quá to/nhỏ)
     wav = wav / (wav.abs().max() + 1e-9)
 
-    # Cắt/pad về đúng số samples
     target_len = TARGET_SR * CLIP_SECONDS
     if wav.numel() >= target_len:
         wav = wav[:target_len]
@@ -76,46 +134,27 @@ def preprocess(path: str) -> torch.Tensor:
 
 
 # ==============================
-# 4) INFERENCE: TRÍCH EMBEDDING
+# 5) INFERENCE
 # ==============================
 @torch.no_grad()
-def infer(path: str) -> float:
-    """
-    Chạy 1 file audio qua WavLM:
-    - preprocess waveform
-    - feature_extractor -> input_values
-    - model forward -> hidden states [B, T, H]
-    - pooling (mean+std) -> embedding [B, 2H]
-    - trả về score tạm thời (để test pipeline chạy OK)
-
-    LƯU Ý: score này CHƯA phải real/fake.
-    Muốn real/fake cần thêm classifier head + train với dữ liệu fake.
-    """
-
-    # 1) Chuẩn hóa audio
+def infer(path: str) -> dict:
     wav = preprocess(path)
 
-    # 2) Convert waveform thành input_values cho model
-    # FeatureExtractor thường nhận numpy/list
     inputs = feature_extractor(
         wav.cpu().numpy(),
         sampling_rate=TARGET_SR,
         return_tensors="pt",
         padding=True,
     )
-
-    # 3) Đưa input lên GPU nếu có
     inputs = {k: v.to(device) for k, v in inputs.items()}
 
-    # 4) Forward qua encoder
-    out = model(**inputs)
-    hs = out.last_hidden_state  # [B, T, H]
+    logits = model(**inputs)
+    probs = torch.softmax(logits, dim=-1).squeeze(0).cpu()
+    pred_idx = int(torch.argmax(probs).item())
 
-    # 5) Pooling: gộp theo thời gian để ra 1 vector/clip
-    mean = hs.mean(dim=1)        # [B, H]
-    std = hs.std(dim=1)          # [B, H]
-    emb = torch.cat([mean, std], dim=1)  # [B, 2H]
-
-    # 6) Score tạm để test (chỉ để thấy có output)
-    score = emb.mean().item()
-    return score
+    return {
+        "mode": "classification",
+        "label": str(id2label.get(pred_idx, f"class_{pred_idx}")),
+        "score": float(probs[pred_idx].item()),
+        "probs": {str(id2label.get(i, f"class_{i}")): float(p) for i, p in enumerate(probs.tolist())},
+    }

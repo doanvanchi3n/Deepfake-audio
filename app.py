@@ -18,10 +18,17 @@ def index():
             path = os.path.join(UPLOAD_FOLDER, file.filename)
             file.save(path)
 
-            score = infer(path)
-            result = f"Model output score: {score:.4f}"
+            output = infer(path)
+            if output["mode"] == "classification":
+                result = f"Prediction: {output['label']} (confidence: {output['score']:.4f})"
+            else:
+                result = (
+                    f"Embedding score: {output['score']:.4f} "
+                    "(current model has no classifier head)"
+                )
 
     return render_template("index.html", result=result)
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    port = int(os.getenv("PORT", "5000"))
+    app.run(debug=True, port=port)
